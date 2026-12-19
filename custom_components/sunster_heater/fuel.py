@@ -17,6 +17,9 @@ MAX_LEVEL = 10
 # the official app shows any level of 11 or more as "MAX".
 PLUS_LEVEL = 11
 RUN_MODE_VENTILATION = 3
+# Run state 5 is standby: in Temperature mode the heater has reached its target
+# and stopped burning, but it still reports as running.
+RUN_STATE_STANDBY = 5
 
 # Longest gap between two status updates that is integrated. A longer gap means
 # Home Assistant lost the heater (restart, Bluetooth dropout), and the burn
@@ -36,6 +39,8 @@ def is_burning(data: dict[str, Any]) -> bool:
     if not data.get("connected") or not data.get("running_state"):
         return False
     if data.get("running_mode") == RUN_MODE_VENTILATION:
+        return False
+    if data.get("raw_run_state") == RUN_STATE_STANDBY:
         return False
     level = data.get("current_level")
     return isinstance(level, int) and level >= MIN_LEVEL

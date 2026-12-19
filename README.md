@@ -65,7 +65,7 @@ The Operating Mode select and Heat Level slider still work alongside the card.
 
 The controller does not report fuel flow, so the integration estimates it. Each heater level is a fixed fuel-pump pulse rate, so the rate is interpolated linearly between the consumption at level 1 and at level 10, using the level the heater is actually running at (in temperature mode this follows the controller's automatic level changes).
 
-- **Fuel Consumption Rate** (L/h) reads 0 when the heater is off, disconnected or in ventilation mode.
+- **Fuel Consumption Rate** (L/h) reads 0 when the heater is off, disconnected, in ventilation mode or in standby.
 - **Plus / High heat** mode runs the heater at maximum and reports level 11 (the official app shows it as "MAX"). It is counted at its own rate, which defaults to the level 10 rate; the heater does not report how much harder, if at all, the pump runs in Plus.
 - **Fuel Used** (L) is a running total that survives restarts. It is a `total_increasing` volume sensor, so it works with Utility Meter helpers (daily/monthly), statistics and cost templates.
 
