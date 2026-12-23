@@ -40,6 +40,12 @@ class FuelTests(unittest.TestCase):
         self.assertEqual(fuel.fuel_rate(running(level=0)), 0.0)
         self.assertEqual(fuel.fuel_rate({}), 0.0)
 
+    def test_no_fuel_in_standby(self):
+        # Temperature mode reached its target: the heater still reports as on.
+        self.assertEqual(fuel.fuel_rate(running(raw_run_state=5)), 0.0)
+        self.assertFalse(fuel.is_burning(running(raw_run_state=5)))
+        self.assertAlmostEqual(fuel.fuel_rate(running(level=10, raw_run_state=2)), 0.45)
+
     def test_running_rate_follows_current_level(self):
         self.assertAlmostEqual(fuel.fuel_rate(running(level=10)), 0.45)
         self.assertAlmostEqual(fuel.fuel_rate(running(level=1, running_mode=2)), 0.16)
