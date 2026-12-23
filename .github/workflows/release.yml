@@ -1,48 +1,163 @@
 name: Publish release
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "custom_components/sunster_heater/manifest.json"
-      - ".github/workflows/release.yml"
+  workflow_run:
+    workflows:
+      - Protocol tests
+      - Validate Home Assistant integration
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: read
+
+# Serialize with the existing Dependabot merge-and-release workflow.
+concurrency:
+  group: dependabot-automerge-release
+  cancel-in-progress: false
 
 jobs:
   release:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
 
-      - name: Read integration version
-        id: version
+      - name: Check both CI workflows passed for main
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          VERSION=$(python - <<'PY'
-          import json
-          from pathlib import Path
-          manifest = json.loads(Path('custom_components/sunster_heater/manifest.json').read_text())
-          print(manifest['version'])
-          PY
-          )
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          for workflow in protocol-tests.yml validate.yml; do
+            result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f head_sha="$SHA" -f event=push -f branch=main -F per_page=1 \
+              --jq '.workflow_runs[0].conclusion // "pending"')
+            if [[ "$result" != success ]]; then
+              echo "$workflow has not passed for $SHA ($result); not releasing."
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
-      - name: Create GitHub release if missing
+      - name: Determine release version
+        if: steps.ci.outputs.ready == 'true'
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          path = Path("custom_components/sunster_heater/manifest.json")
+          text = path.read_text()
+          manifest = json.loads(text)
+
+          def parse(value):
+              match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", value)
+              return tuple(map(int, match.groups())) if match else None
+
+          version = parse(manifest["version"])
+          if version is None:
+              raise SystemExit("Manifest version must be a stable semantic version")
+
+          releases = json.loads((Path(os.environ["RUNNER_TEMP"]) / "releases.json").read_text())
+          published = [
+              (parse(item["tag_name"]), item["tag_name"])
+              for page in releases for item in page
+              if not item["draft"] and not item["prerelease"] and parse(item["tag_name"])
+          ]
+
+          if not published:
+              raise SystemExit("No published stable release found")
+
+          latest, latest_tag = max(published)
+          if version < latest:
+              raise SystemExit("Manifest version is older than the latest release")
+
+          auto_bump = version == latest
+          if auto_bump:
+              result = subprocess.run([
+                  "git", "diff", "--quiet", latest_tag, "HEAD", "--",
+                  "custom_components/sunster_heater/", "hacs.json",
+              ])
+              if result.returncode == 0:
+                  print("No integration changes since the last release.")
+                  raise SystemExit(0)
+              if result.returncode != 1:
+                  raise SystemExit("Could not compare integration changes")
+              version = (version[0], version[1], version[2] + 1)
+
+          new_version = ".".join(map(str, version))
+          tag = f"v{new_version}"
+          if auto_bump:
+              # Preserve the manifest formatting and change only the version.
+              text, count = re.subn(
+                  r'("version"\s*:\s*)"[^"]+"',
+                  lambda match: match.group(1) + json.dumps(new_version),
+                  text,
+              )
+              if count != 1:
+                  raise SystemExit("Expected exactly one manifest version")
+              path.write_text(text)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag={tag}", file=output)
+              print(f"bump={str(auto_bump).lower()}", file=output)
+          PY
+
+      - name: Commit version and publish release
+        if: steps.version.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
+          BUMP: ${{ steps.version.outputs.bump }}
         shell: bash
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; nothing to do."
+          set -euo pipefail
+          # Avoid publishing an obsolete snapshot if main moved during this run.
+          git fetch origin main
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+            echo "Main moved; its CI completion will trigger another release check."
             exit 0
           fi
-          gh release create "$TAG" \
-            --target "$GITHUB_SHA" \
-            --title "$TAG" \
-            --generate-notes
+
+          if [[ "$BUMP" == true ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add custom_components/sunster_heater/manifest.json
+            git commit -m "chore: release $TAG [skip ci]"
+          fi
+
+          SHA=$(git rev-parse HEAD)
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            if [[ "$(git rev-parse "$TAG^{commit}")" != "$SHA" ]]; then
+              echo "Tag $TAG already points to a different commit." >&2
+              exit 1
+            fi
+          else
+            git tag "$TAG" "$SHA"
+          fi
+
+          # Push the version and tag together; never force-push main.
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
